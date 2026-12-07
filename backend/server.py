@@ -23,6 +23,7 @@ import base64
 import logging
 import asyncio
 import httpx
+from drive_scan import list_drive_scan_items, valid_drive_folder_id
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Annotated, Dict, Any
@@ -1102,17 +1103,37 @@ async def rename_file(file_id: str, body: RenameApprove, current: dict = Depends
 
 # ----- Scanning -----
 @api.post("/scan/gdrive/{source_id}")
-async def scan_gdrive(source_id: str, current: dict = Depends(get_current_user)):
+async def scan_gdrive(source_id: str, current: dict = Depends(get_current_user), folder_id: Optional[str] = None):
     src = await sources_col.find_one({"id": source_id, "user_id": current["id"], "type": "gdrive"})
     if not src:
         raise HTTPException(404, "Source not found")
-    files = await drive_list_files(src["access_token"], page_size=100)
+    if not valid_drive_folder_id(folder_id):
+        raise HTTPException(422, "Invalid Google Drive folder ID")
+    headers = {"Authorization": f"Bearer {src['access_token']}"}
+    async with httpx.AsyncClient(timeout=8) as client:
+        async def fetch_page(params):
+            response = await client.get(
+                "https://www.googleapis.com/drive/v3/files", headers=headers, params=params
+            )
+            if response.status_code != 200:
+                raise HTTPException(400, "Google Drive listing failed; check the source connection.")
+            return response.json()
+
+        try:
+            files, scan_complete, pages_read, first_page_ids = await asyncio.wait_for(
+                list_drive_scan_items(fetch_page, folder_id), timeout=30
+            )
+        except (TimeoutError, httpx.TimeoutException) as exc:
+            raise HTTPException(504, "Google Drive listing timed out. Try again or select a smaller folder.") from exc
+        except httpx.RequestError as exc:
+            raise HTTPException(502, "Could not reach Google Drive.") from exc
+
     # Batch existence check to avoid N+1
     existing_map = {
         doc["external_id"]: doc
         async for doc in files_col.find(
             {"user_id": current["id"], "source_id": source_id},
-            {"external_id": 1, "id": 1, "_id": 0},
+            {"external_id": 1, "id": 1, "sha256": 1, "fingerprint_kind": 1, "phash": 1, "text_preview": 1, "_id": 0},
         )
     }
     added = 0
@@ -1123,10 +1144,14 @@ async def scan_gdrive(source_id: str, current: dict = Depends(get_current_user))
         size = int(f.get("size", 0) or 0)
         sha = f.get("md5Checksum", "")  # Complete binary-file checksum
         fingerprint_kind = "gdrive_md5" if sha else "unknown"
-        text = ""
-        phash = None
+        # Only the same first page as before is eligible for content sampling.
+        sample_allowed = external_id in first_page_ids
+        previous = existing_map.get(external_id, {})
+        unchanged = bool(sha and previous.get("fingerprint_kind") == "gdrive_md5" and previous.get("sha256") == sha)
+        text = previous.get("text_preview", "") if unchanged else ""
+        phash = previous.get("phash") if unchanged else None
         # download sample to compute sha256 + text for textual files
-        if size and size < 5 * 1024 * 1024 and (mime.startswith("text/") or name.lower().endswith((".txt", ".md", ".pdf", ".docx", ".csv", ".json"))):
+        if sample_allowed and size and size < 5 * 1024 * 1024 and (mime.startswith("text/") or name.lower().endswith((".txt", ".md", ".pdf", ".docx", ".csv", ".json"))):
             try:
                 data = await drive_download_sample(src["access_token"], external_id, max_bytes=200000)
                 if data:
@@ -1136,7 +1161,7 @@ async def scan_gdrive(source_id: str, current: dict = Depends(get_current_user))
                     text = extract_text_from_bytes(data, mime, name)
             except Exception as e:
                 logger.warning(f"Drive sample download failed: {e}")
-        elif mime.startswith("image/") and size and size < 8 * 1024 * 1024:
+        elif sample_allowed and mime.startswith("image/") and size and size < 8 * 1024 * 1024:
             # NOTE: this is a best-effort partial download (200KB) — enough to
             # decode many JPEGs/PNGs for phash purposes, but not guaranteed
             # for every image. A full-file download would be more reliable
@@ -1172,7 +1197,12 @@ async def scan_gdrive(source_id: str, current: dict = Depends(get_current_user))
         else:
             await files_col.insert_one(rec)
             added += 1
-    return {"added": added, "total_listed": len(files)}
+    return {
+        "added": added, "total_listed": len(files), "pages_read": pages_read,
+        "scan_complete": scan_complete, "folder_id": folder_id,
+        "content_sample_scope": "first_page_only",
+        "notice": None if scan_complete else "Drive listing is incomplete. Select a smaller folder to inspect the remainder.",
+    }
 
 
 @api.post("/scan/dropbox/{source_id}")
