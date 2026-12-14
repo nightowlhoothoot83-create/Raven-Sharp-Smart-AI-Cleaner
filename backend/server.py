@@ -28,6 +28,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Annotated, Dict, Any
 from pydantic import BaseModel, EmailStr, Field
 from content_review import SYSTEM as REVIEW_SYSTEM, normalize_preview, parse_recommendations, safe_name, MAX_BATCH_BYTES, exact_fingerprint
+from revision_pipeline import (analyze_groups as analyze_revision_groups, plan_batches, plan_ai_batches,
+                               compress_excerpt, estimate_batch_cost_aud,
+                               suggested_name as content_suggested_name)
+from organization import organization_plan
 from passlib.context import CryptContext
 from jose import jwt, JWTError
 
@@ -83,7 +87,9 @@ CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5")
 OWNER_EMAIL = os.environ.get("OWNER_EMAIL", "ascensiondigitalagency@outlook.com")
 FRONTEND_URL = os.environ.get("FRONTEND_URL", "https://cleaner.raven-sharp.com").rstrip("/")
 STRIPE_PRICE_ID_PRO = os.environ.get("STRIPE_PRICE_ID_PRO", "")
-GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "")
+GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "928784539011-gadd6rehp3rotsoorpup06ps8eca099o.apps.googleusercontent.com")  # public OAuth client ID, project smart-device-cleaner
+MICROSOFT_CLIENT_ID = os.environ.get("MICROSOFT_CLIENT_ID", "")
+DROPBOX_APP_KEY = os.environ.get("DROPBOX_APP_KEY", "")
 SMTP_HOST = os.environ.get("SMTP_HOST", "")
 SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
 SMTP_USER = os.environ.get("SMTP_USER", "")
@@ -101,9 +107,15 @@ if STRIPE_KEY and not STRIPE_WEBHOOK_SECRET:
 # sources, unlimited scans. (First tier design for this app — adjust freely,
 # nothing else in the codebase assumes these specific numbers.)
 TIERS = {
-    "free": {"max_sources": 1, "scans_per_month": 20, "price": 0},
-    "pro":  {"max_sources": 999, "scans_per_month": 99999, "price": 9},
-    "owner": {"max_sources": 999, "scans_per_month": 99999, "price": 0},
+    # Tight limits: accounts, files added/viewed, scans, AI batches and
+    # estimated AI spend per run. Deterministic grouping is free; AI only
+    # sees uncertain/generic/half-draft files (see pricing audit).
+    "free": {"max_sources": 1, "max_files": 500, "scans_per_month": 20,
+             "ai_batches_per_month": 5, "ai_cost_cap_aud_per_run": 0.30, "price": 0},
+    "pro":  {"max_sources": 10, "max_files": 10000, "scans_per_month": 500,
+             "ai_batches_per_month": 100, "ai_cost_cap_aud_per_run": 6.00, "price": 9},
+    "owner": {"max_sources": 50, "max_files": 50000, "scans_per_month": 99999,
+              "ai_batches_per_month": 99999, "ai_cost_cap_aud_per_run": 999.0, "price": 0},
 }
 
 for _w in _startup_warnings:
@@ -113,7 +125,7 @@ client = AsyncIOMotorClient(MONGO_URL)
 db = client[DB_NAME]
 users_col = db.users
 files_col = db.files
-sources_col = db.sources  # Google Drive / Dropbox connections
+sources_col = db.sources  # Drive/Dropbox/OneDrive/Google Photos connections (multiple accounts per provider)
 
 pwd_ctx = CryptContext(schemes=["bcrypt"], deprecated="auto")
 oauth2 = OAuth2PasswordBearer(tokenUrl="/api/auth/login")
@@ -179,11 +191,17 @@ class ConnectOneDrive(BaseModel):
 
 class ConnectGPhotos(BaseModel):
     access_token: str
-    account_label: str = "My Google Photos"
+    account_label: str = "My Google Photos (selected only)"
+
+
+class ReconnectSource(BaseModel):
+    access_token: str
+    account_label: Optional[str] = None
 
 
 class RenameApprove(BaseModel):
     new_name: str
+    approved: bool = False
 
 
 class FileRecord(BaseModel):
@@ -224,29 +242,48 @@ def user_public(user: dict) -> dict:
     limits = TIERS.get(tier, TIERS["free"])
     return {"id": user["id"], "email": user["email"], "full_name": user.get("full_name"),
             "tier": tier, "scans_this_month": int(user.get("scans_this_month") or 0),
-            "scans_limit": limits["scans_per_month"], "max_sources": limits["max_sources"]}
+            "scans_limit": limits["scans_per_month"], "max_sources": limits["max_sources"],
+            "max_files": limits["max_files"], "ai_batches_per_month": limits["ai_batches_per_month"]}
 
 
 async def enforce_scan_limit(user: dict):
     tier = user.get("tier") or "free"
-    if tier in ("pro", "owner"):
-        return
+    limits = TIERS.get(tier, TIERS["free"])
     month = datetime.now(timezone.utc).strftime("%Y-%m")
     if user.get("scans_month") != month:
         await users_col.update_one({"id": user["id"]}, {"$set": {"scans_month": month, "scans_this_month": 0}})
         user["scans_month"] = month; user["scans_this_month"] = 0
-    if int(user.get("scans_this_month") or 0) >= TIERS["free"]["scans_per_month"]:
-        raise HTTPException(402, "Free plan scan limit reached (20/month). Upgrade to Pro for unlimited scans.")
+    if int(user.get("scans_this_month") or 0) >= limits["scans_per_month"]:
+        raise HTTPException(402, f"Scan limit reached ({limits['scans_per_month']}/month on {tier}). "
+                                 + ("Upgrade to Pro for more." if tier == "free" else "Resets next month."))
     await users_col.update_one({"id": user["id"]}, {"$inc": {"scans_this_month": 1}})
+    user["scans_this_month"] = int(user.get("scans_this_month") or 0) + 1
 
 
 async def enforce_source_limit(user: dict):
     tier = user.get("tier") or "free"
-    if tier in ("pro", "owner"):
-        return
+    limits = TIERS.get(tier, TIERS["free"])
     count = await sources_col.count_documents({"user_id": user["id"]})
-    if count >= TIERS["free"]["max_sources"]:
-        raise HTTPException(402, "Free plan includes 1 connected source. Upgrade to Pro for more.")
+    if count >= limits["max_sources"]:
+        raise HTTPException(402, f"{tier.capitalize()} plan includes {limits['max_sources']} connected "
+                                 f"account(s). " + ("Upgrade to Pro for up to 10." if tier == "free"
+                                                     else "Disconnect an account to add another."))
+
+
+async def enforce_file_limit(user: dict, adding: int = 1):
+    """Tight cap on files added/viewed per account."""
+    tier = user.get("tier") or "free"
+    limits = TIERS.get(tier, TIERS["free"])
+    count = await files_col.count_documents({"user_id": user["id"]})
+    if count + adding > limits["max_files"]:
+        raise HTTPException(402, f"File limit reached ({limits['max_files']} files on {tier}). "
+                                 + ("Upgrade to Pro for 10,000 files." if tier == "free"
+                                    else "Remove old scan records to add more."))
+    return count
+
+
+def tier_file_cap(user: dict) -> int:
+    return TIERS.get(user.get("tier") or "free", TIERS["free"])["max_files"]
 
 
 async def get_current_user(token: Annotated[str, Depends(oauth2)]) -> dict:
@@ -426,7 +463,7 @@ async def _fetch_bytes_for_file(file_rec: dict, user_id: str) -> Optional[bytes]
     the phone itself to resend the bytes, since nothing server-side retains
     them (see module-level note on this app's storage model)."""
     source = file_rec.get("source")
-    if source not in ("gdrive", "dropbox") or not file_rec.get("source_id"):
+    if source not in ("gdrive", "dropbox", "onedrive") or not file_rec.get("source_id"):
         return None
     src = await sources_col.find_one({"id": file_rec["source_id"], "user_id": user_id})
     if not src:
@@ -436,6 +473,8 @@ async def _fetch_bytes_for_file(file_rec: dict, user_id: str) -> Optional[bytes]
             return await drive_download_sample(src["access_token"], file_rec["external_id"], max_bytes=5_000_000)
         elif source == "dropbox":
             return await dropbox_download_sample(src["access_token"], file_rec["external_id"], max_bytes=5_000_000)
+        elif source == "onedrive":
+            return await onedrive_download_sample(src["access_token"], file_rec["external_id"], max_bytes=5_000_000)
     except Exception as e:
         logger.warning(f"Vision byte re-fetch failed for {file_rec.get('id')}: {e}")
         return None
@@ -755,19 +794,29 @@ async def dropbox_rename(access_token: str, path: str, new_name: str) -> bool:
         return r.status_code == 200
 
 
-async def onedrive_list_files(access_token: str, page_size: int = 100) -> List[dict]:
-    """List files from OneDrive via Microsoft Graph API."""
+async def onedrive_list_files(access_token: str, page_size: int = 200) -> List[dict]:
+    """Recursively list OneDrive files via Microsoft Graph delta.
+
+    Delta returns the whole drive (all folders), paginated by
+    @odata.nextLink. Capped at 2,000 files to match backend listing limits.
+    Requires delegated Files.ReadWrite (rename/delete) or Files.Read.
+    """
     headers = {"Authorization": f"Bearer {access_token}"}
-    params = {"$top": page_size, "$select": "id,name,file,size,createdDateTime"}
-    async with httpx.AsyncClient(timeout=30) as ac:
-        r = await ac.get(
-            "https://graph.microsoft.com/v1.0/me/drive/root/children",
-            headers=headers, params=params,
-        )
-        if r.status_code != 200:
-            raise HTTPException(400, f"OneDrive API error: {r.text[:200]}")
-        # Filter out folders — only files have a "file" facet
-        return [f for f in r.json().get("value", []) if "file" in f]
+    url = "https://graph.microsoft.com/v1.0/me/drive/root/delta"
+    params = {"$top": page_size, "$select": "id,name,file,size,createdDateTime,lastModifiedDateTime,deleted,root"}
+    out: List[dict] = []
+    async with httpx.AsyncClient(timeout=60) as ac:
+        while url and len(out) < 2000:
+            r = await ac.get(url, headers=headers, params=params)
+            params = None  # nextLink already carries its query
+            if r.status_code != 200:
+                raise HTTPException(400, f"OneDrive API error: {r.text[:200]}")
+            data = r.json()
+            for f in data.get("value", []):
+                if "file" in f and "deleted" not in f and "root" not in f:
+                    out.append(f)
+            url = data.get("@odata.nextLink")
+    return out[:2000]
 
 
 async def onedrive_download_sample(access_token: str, file_id: str, max_bytes: int = 200000) -> bytes:
@@ -799,61 +848,124 @@ async def onedrive_rename(access_token: str, file_id: str, new_name: str) -> boo
         return r.status_code == 200
 
 
-async def gphotos_list_files(access_token: str, page_size: int = 100) -> List[dict]:
-    """List media items from Google Photos via the Photos Library API.
-    NOTE: this needs the photoslibrary.readonly (or .appendonly / .sharing)
-    OAuth scope in addition to Drive's scope — a separate consent screen
-    permission from regular Drive access."""
+async def gphotos_validate_token(access_token: str) -> dict:
+    """Validate a Google Photos *Picker* token and return account identity.
+
+    Google removed whole-library Photos read scopes on 31 Mar 2025
+    (photoslibrary.readonly etc.). The only supported route to existing
+    photos is the Picker API: the user hand-selects items per session
+    with scope photospicker.mediaitems.readonly. There is no unattended
+    whole-library scan and no delete/rename of pre-existing photos.
+    """
     headers = {"Authorization": f"Bearer {access_token}"}
-    params = {"pageSize": page_size}
     async with httpx.AsyncClient(timeout=30) as ac:
-        r = await ac.get(
-            "https://photoslibrary.googleapis.com/v1/mediaItems",
-            headers=headers, params=params,
-        )
+        r = await ac.get("https://oauth2.googleapis.com/tokeninfo", params={"access_token": access_token})
         if r.status_code != 200:
-            raise HTTPException(400, f"Google Photos API error: {r.text[:200]}")
-        items = r.json().get("mediaItems", [])
-        # Normalize to the same shape used elsewhere (id/name/mimeType/size)
-        return [
-            {
-                "id": item["id"],
-                "name": item.get("filename", item["id"]),
-                "mimeType": item.get("mimeType", "image/jpeg"),
-                "size": None,  # Photos API doesn't expose file size directly
-                "createdTime": item.get("mediaMetadata", {}).get("creationTime"),
-                "_base_url": item.get("baseUrl"),
-            }
-            for item in items
-        ]
+            raise HTTPException(400, "Google Photos token is invalid or expired. Reconnect Google Photos.")
+        scopes = (r.json().get("scope") or "").split()
+        if "https://www.googleapis.com/auth/photospicker.mediaitems.readonly" not in scopes:
+            raise HTTPException(400, "Google Photos needs Picker access (photospicker.mediaitems.readonly). Whole-library Photos access was removed by Google in 2025; reconnect and select photos in the picker.")
+        info = r.json()
+        email = info.get("email")
+        sub = info.get("sub") or info.get("user_id")
+        if not email:
+            u = await ac.get("https://openidconnect.googleapis.com/v1/userinfo", headers=headers)
+            if u.status_code == 200:
+                email = u.json().get("email"); sub = sub or u.json().get("sub")
+    return {"account_id": sub or email, "account_email": email}
 
 
-async def gphotos_download_sample(access_token: str, media_item: dict, max_bytes: int = 200000) -> bytes:
-    """Google Photos requires appending a size/download parameter to the
-    item's baseUrl (which itself expires after ~60 minutes) rather than
-    hitting a stable per-item content endpoint like Drive/OneDrive."""
-    base_url = media_item.get("_base_url")
+async def gphotos_picker_create(access_token: str, max_items: int = 2000) -> dict:
+    headers = {"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"}
+    async with httpx.AsyncClient(timeout=30) as ac:
+        r = await ac.post("https://photospicker.googleapis.com/v1/sessions",
+                          headers=headers, json={"pickingConfig": {"maxItemCount": str(max_items)}})
+        if r.status_code not in (200, 201):
+            raise HTTPException(400, f"Google Photos Picker error: {r.text[:200]}")
+        return r.json()
+
+
+async def gphotos_picker_get(access_token: str, session_id: str) -> dict:
+    headers = {"Authorization": f"Bearer {access_token}"}
+    async with httpx.AsyncClient(timeout=30) as ac:
+        r = await ac.get(f"https://photospicker.googleapis.com/v1/sessions/{session_id}", headers=headers)
+        if r.status_code != 200:
+            raise HTTPException(400, f"Google Photos Picker error: {r.text[:200]}")
+        return r.json()
+
+
+async def gphotos_picker_items(access_token: str, session_id: str) -> List[dict]:
+    headers = {"Authorization": f"Bearer {access_token}"}
+    out, page_token = [], None
+    async with httpx.AsyncClient(timeout=60) as ac:
+        while len(out) < 2000:
+            params = {"sessionId": session_id, "pageSize": 100}
+            if page_token:
+                params["pageToken"] = page_token
+            r = await ac.get("https://photospicker.googleapis.com/v1/mediaItems", headers=headers, params=params)
+            if r.status_code != 200:
+                raise HTTPException(400, f"Google Photos Picker error: {r.text[:200]}")
+            data = r.json()
+            out.extend(data.get("mediaItems", []))
+            page_token = data.get("nextPageToken")
+            if not page_token:
+                break
+    return out[:2000]
+
+
+async def gphotos_download_hash(access_token: str, media_file: dict):
+    """Stream a picked item once: full sha256 + size + first bytes for phash.
+
+    baseUrl expires in ~60 minutes, so hashing happens at import time and
+    only metadata is stored. Videos use =dv, photos =d; both need the
+    OAuth Authorization header.
+    """
+    base_url = media_file.get("baseUrl")
     if not base_url:
-        raise HTTPException(400, "Google Photos media item missing baseUrl")
+        return "", 0, b""
+    suffix = "=dv" if (media_file.get("mimeType") or "").startswith("video/") else "=d"
+    headers = {"Authorization": f"Bearer {access_token}"}
+    digest, size, head = hashlib.sha256(), 0, b""
+    async with httpx.AsyncClient(timeout=120, follow_redirects=True) as ac:
+        async with ac.stream("GET", f"{base_url}{suffix}", headers=headers) as r:
+            if r.status_code != 200:
+                return "", 0, b""
+            async for chunk in r.aiter_bytes(262144):
+                digest.update(chunk); size += len(chunk)
+                if len(head) < 2_000_000:
+                    head += chunk[:2_000_000 - len(head)]
+    return digest.hexdigest(), size, head
+
+
+async def provider_identity(source_type: str, access_token: str) -> dict:
+    """Stable account identity per provider, so multiple accounts of the
+    same provider can coexist and reconnecting the same account updates
+    its token instead of creating a duplicate source."""
+    headers = {"Authorization": f"Bearer {access_token}"}
     async with httpx.AsyncClient(timeout=30) as ac:
-        r = await ac.get(f"{base_url}=d")  # "=d" requests full download
-        if r.status_code != 200:
-            raise HTTPException(400, f"Google Photos download error: {r.status_code}")
-        return r.content[:max_bytes]
-
-
-async def gphotos_delete(access_token: str, media_item_id: str) -> bool:
-    """IMPORTANT: the Google Photos Library API has no delete/trash endpoint
-    for media items created outside your own app (i.e. photos the user took
-    with their camera, not uploaded through this app) — Google intentionally
-    restricts this to protect users' photo libraries. Deletion for
-    non-app-created items has to be done by the user in the Google Photos
-    app itself; this function will only work for items this app uploaded."""
-    logger.warning(
-        "gphotos_delete called — Google Photos API cannot delete items not "
-        "created by this app. This will likely fail for pre-existing photos."
-    )
-    return False
+        if source_type == "gdrive":
+            r = await ac.get("https://www.googleapis.com/drive/v3/about",
+                             headers=headers, params={"fields": "user(permissionId,emailAddress,displayName)"})
+            if r.status_code != 200:
+                raise HTTPException(400, f"Drive API error: {r.text[:200]}")
+            u = r.json().get("user", {})
+            return {"account_id": u.get("permissionId") or u.get("emailAddress"), "account_email": u.get("emailAddress")}
+        if source_type == "dropbox":
+            r = await ac.post("https://api.dropboxapi.com/2/users/get_current_account", headers=headers)
+            if r.status_code != 200:
+                raise HTTPException(400, f"Dropbox API error: {r.text[:200]}")
+            u = r.json()
+            return {"account_id": u.get("account_id"), "account_email": u.get("email")}
+        if source_type == "onedrive":
+            r = await ac.get("https://graph.microsoft.com/v1.0/me",
+                             headers=headers, params={"$select": "id,mail,userPrincipalName"})
+            if r.status_code != 200:
+                raise HTTPException(400, f"OneDrive API error: {r.text[:200]}")
+            u = r.json()
+            return {"account_id": u.get("id"), "account_email": u.get("mail") or u.get("userPrincipalName")}
+        if source_type == "gphotos":
+            return await gphotos_validate_token(access_token)
+    raise HTTPException(400, "Unsupported source type")
 
 
 # ---------- Routes ----------
@@ -906,7 +1018,12 @@ async def me(current: dict = Depends(get_current_user)):
 
 @api.get("/auth/config")
 async def auth_config():
-    return {"google_client_id": GOOGLE_CLIENT_ID or None, "google_signin": bool(GOOGLE_CLIENT_ID)}
+    return {"google_client_id": GOOGLE_CLIENT_ID or None, "google_signin": bool(GOOGLE_CLIENT_ID),
+            "microsoft_client_id": MICROSOFT_CLIENT_ID or None,
+            "dropbox_app_key": DROPBOX_APP_KEY or None,
+            "providers": {"gdrive": bool(GOOGLE_CLIENT_ID), "gphotos": bool(GOOGLE_CLIENT_ID),
+                          "onedrive": bool(MICROSOFT_CLIENT_ID), "dropbox": bool(DROPBOX_APP_KEY)},
+            "google_photos_mode": "picker_selected_only"}
 
 
 @api.post("/auth/google", response_model=Token)
@@ -977,100 +1094,94 @@ async def reset_password(payload: ResetIn):
 
 
 # ----- Sources -----
+SOURCE_TYPES = ("gdrive", "dropbox", "onedrive", "gphotos")
+SOURCE_LABELS = {"gdrive": "Google Drive", "dropbox": "Dropbox",
+                 "onedrive": "OneDrive", "gphotos": "Google Photos (selected only)"}
+
+
 @api.get("/sources")
 async def list_sources(current: dict = Depends(get_current_user)):
     srcs = await sources_col.find(
         {"user_id": current["id"]},
         {"_id": 0, "access_token": 0},
     ).to_list(100)
-    return {"sources": srcs}
+    tier = current.get("tier") or "free"
+    return {"sources": srcs, "sources_count": len(srcs),
+            "max_sources": TIERS.get(tier, TIERS["free"])["max_sources"], "tier": tier}
+
+
+async def _connect_source(source_type: str, access_token: str, account_label: str, current: dict):
+    identity = await provider_identity(source_type, access_token)
+    existing = None
+    if identity.get("account_id"):
+        existing = await sources_col.find_one(
+            {"user_id": current["id"], "type": source_type, "account_id": identity["account_id"]})
+    label = (account_label or "").strip() or f"My {SOURCE_LABELS[source_type]}"
+    if identity.get("account_email") and label in (f"My {SOURCE_LABELS[source_type]}", "My Drive", "My Dropbox", "My OneDrive", "My Google Photos"):
+        label = f"{SOURCE_LABELS[source_type]} — {identity['account_email']}"
+    now = datetime.now(timezone.utc).isoformat()
+    if existing:
+        # Reconnecting the same account refreshes its token; it does not
+        # consume another source slot (free tier stays usable on expiry).
+        await sources_col.update_one({"id": existing["id"]}, {"$set": {
+            "access_token": access_token, "label": label,
+            "account_email": identity.get("account_email"), "updated_at": now}})
+        return {"id": existing["id"], "type": source_type, "label": label,
+                "account_email": identity.get("account_email"), "reconnected": True}
+    await enforce_source_limit(current)
+    sid = str(uuid.uuid4())
+    await sources_col.insert_one({
+        "id": sid, "user_id": current["id"], "type": source_type, "label": label,
+        "account_id": identity.get("account_id"), "account_email": identity.get("account_email"),
+        "access_token": access_token, "created_at": now, "updated_at": now,
+    })
+    return {"id": sid, "type": source_type, "label": label,
+            "account_email": identity.get("account_email"), "reconnected": False}
 
 
 @api.post("/sources/gdrive")
 async def connect_gdrive(body: ConnectDrive, current: dict = Depends(get_current_user)):
-    await enforce_source_limit(current)
-    # validate token by calling drive
-    try:
-        await drive_list_files(body.access_token, page_size=1)
-    except HTTPException as e:
-        raise e
-    sid = str(uuid.uuid4())
-    doc = {
-        "id": sid,
-        "user_id": current["id"],
-        "type": "gdrive",
-        "label": body.account_label,
-        "access_token": body.access_token,
-        "created_at": datetime.now(timezone.utc).isoformat(),
-    }
-    await sources_col.insert_one(doc)
-    return {"id": sid, "type": "gdrive", "label": body.account_label}
+    return await _connect_source("gdrive", body.access_token, body.account_label, current)
 
 
 @api.post("/sources/dropbox")
 async def connect_dropbox(body: ConnectDropbox, current: dict = Depends(get_current_user)):
-    await enforce_source_limit(current)
-    try:
-        await dropbox_list_files(body.access_token)
-    except HTTPException as e:
-        raise e
-    sid = str(uuid.uuid4())
-    doc = {
-        "id": sid,
-        "user_id": current["id"],
-        "type": "dropbox",
-        "label": body.account_label,
-        "access_token": body.access_token,
-        "created_at": datetime.now(timezone.utc).isoformat(),
-    }
-    await sources_col.insert_one(doc)
-    return {"id": sid, "type": "dropbox", "label": body.account_label}
+    return await _connect_source("dropbox", body.access_token, body.account_label, current)
 
 
 @api.post("/sources/onedrive")
 async def connect_onedrive(body: ConnectOneDrive, current: dict = Depends(get_current_user)):
-    await enforce_source_limit(current)
-    try:
-        await onedrive_list_files(body.access_token, page_size=1)
-    except HTTPException as e:
-        raise e
-    sid = str(uuid.uuid4())
-    doc = {
-        "id": sid,
-        "user_id": current["id"],
-        "type": "onedrive",
-        "label": body.account_label,
-        "access_token": body.access_token,
-        "created_at": datetime.now(timezone.utc).isoformat(),
-    }
-    await sources_col.insert_one(doc)
-    return {"id": sid, "type": "onedrive", "label": body.account_label}
+    return await _connect_source("onedrive", body.access_token, body.account_label, current)
 
 
 @api.post("/sources/gphotos")
 async def connect_gphotos(body: ConnectGPhotos, current: dict = Depends(get_current_user)):
-    await enforce_source_limit(current)
-    try:
-        await gphotos_list_files(body.access_token, page_size=1)
-    except HTTPException as e:
-        raise e
-    sid = str(uuid.uuid4())
-    doc = {
-        "id": sid,
-        "user_id": current["id"],
-        "type": "gphotos",
-        "label": body.account_label,
-        "access_token": body.access_token,
-        "created_at": datetime.now(timezone.utc).isoformat(),
-    }
-    await sources_col.insert_one(doc)
-    return {"id": sid, "type": "gphotos", "label": body.account_label}
+    return await _connect_source("gphotos", body.access_token, body.account_label, current)
+
+
+@api.post("/sources/{source_id}/reconnect")
+async def reconnect_source(source_id: str, body: ReconnectSource, current: dict = Depends(get_current_user)):
+    src = await sources_col.find_one({"id": source_id, "user_id": current["id"]})
+    if not src:
+        raise HTTPException(404, "Source not found")
+    identity = await provider_identity(src["type"], body.access_token)
+    if src.get("account_id") and identity.get("account_id") and src["account_id"] != identity["account_id"]:
+        raise HTTPException(409, "That sign-in is a different account. Use Add account to connect it as a separate source.")
+    label = (body.account_label or "").strip() or src.get("label")
+    await sources_col.update_one({"id": source_id}, {"$set": {
+        "access_token": body.access_token, "label": label,
+        "account_id": identity.get("account_id") or src.get("account_id"),
+        "account_email": identity.get("account_email"),
+        "updated_at": datetime.now(timezone.utc).isoformat()}})
+    return {"id": source_id, "type": src["type"], "label": label, "reconnected": True}
 
 
 @api.delete("/sources/{source_id}")
 async def disconnect_source(source_id: str, current: dict = Depends(get_current_user)):
     res = await sources_col.delete_one({"id": source_id, "user_id": current["id"]})
-    # delete associated files
+    if not res.deleted_count:
+        raise HTTPException(404, "Source not found")
+    # Scan records for this account only; other accounts stay untouched.
     await files_col.delete_many({"user_id": current["id"], "source_id": source_id})
     return {"deleted": res.deleted_count}
 
@@ -1082,6 +1193,7 @@ async def upload_file(
     current: dict = Depends(get_current_user),
 ):
     """Upload a single device file. Computes hash + text preview, stores metadata."""
+    await enforce_file_limit(current)
     data = await file.read()
     if len(data) > 25 * 1024 * 1024:
         raise HTTPException(413, "File too large (>25MB)")
@@ -1130,6 +1242,7 @@ class FileRegisterBatch(BaseModel):
 async def register_files(body: FileRegisterBatch, current: dict = Depends(get_current_user)):
     """Register device media (photos/videos) by metadata + hash only — no upload.
     Skips already-registered (same sha256 + external_id) records."""
+    await enforce_file_limit(current, adding=len(body.items))
     added = 0
     records = []
     for item in body.items:
@@ -1170,12 +1283,14 @@ async def list_files(current: dict = Depends(get_current_user)):
     files = await files_col.find(
         {"user_id": current["id"]},
         {"_id": 0, "user_id": 0},
-    ).to_list(2000)
-    return {"files": files, "count": len(files)}
+    ).to_list(tier_file_cap(current))
+    return {"files": files, "count": len(files), "max_files": tier_file_cap(current)}
 
 
 @api.delete("/files/{file_id}")
-async def delete_file(file_id: str, current: dict = Depends(get_current_user)):
+async def delete_file(file_id: str, approved: bool = False, current: dict = Depends(get_current_user)):
+    if not approved:
+        raise HTTPException(403, "Permission required: confirm this exact removal before it runs.")
     rec = await files_col.find_one({"id": file_id, "user_id": current["id"]})
     if not rec:
         raise HTTPException(404, "File not found")
@@ -1201,6 +1316,8 @@ async def delete_file(file_id: str, current: dict = Depends(get_current_user)):
 
 @api.post("/files/{file_id}/rename")
 async def rename_file(file_id: str, body: RenameApprove, current: dict = Depends(get_current_user)):
+    if not body.approved:
+        raise HTTPException(403, "Permission required: confirm this exact rename before it runs.")
     rec = await files_col.find_one({"id": file_id, "user_id": current["id"]})
     if not rec:
         raise HTTPException(404, "File not found")
@@ -1382,6 +1499,146 @@ async def scan_dropbox(source_id: str, current: dict = Depends(get_current_user)
     return {"added": added, "total_listed": len(files)}
 
 
+async def _upsert_scan_records(current: dict, source_id: str, records: List[dict]) -> int:
+    # Tight file cap: only ingest up to the tier allowance.
+    existing_count = await files_col.count_documents({"user_id": current["id"]})
+    room = max(0, tier_file_cap(current) - existing_count)
+    known = {doc["external_id"] async for doc in files_col.find(
+        {"user_id": current["id"], "source_id": source_id}, {"external_id": 1, "_id": 0})}
+    records = [r for r in records if r["external_id"] in known] + \
+              [r for r in records if r["external_id"] not in known][:room]
+    existing_map = {
+        doc["external_id"]: doc
+        async for doc in files_col.find(
+            {"user_id": current["id"], "source_id": source_id},
+            {"external_id": 1, "id": 1, "_id": 0},
+        )
+    }
+    added = 0
+    for rec in records:
+        rec["id"] = existing_map.get(rec["external_id"], {}).get("id") or str(uuid.uuid4())
+        if rec["external_id"] in existing_map:
+            await files_col.update_one({"id": rec["id"], "user_id": current["id"]}, {"$set": rec})
+        else:
+            await files_col.insert_one(rec); added += 1
+    return added
+
+
+@api.post("/scan/onedrive/{source_id}")
+async def scan_onedrive(source_id: str, current: dict = Depends(get_current_user)):
+    await enforce_scan_limit(current)
+    src = await sources_col.find_one({"id": source_id, "user_id": current["id"], "type": "onedrive"})
+    if not src:
+        raise HTTPException(404, "Source not found")
+    files = await onedrive_list_files(src["access_token"])
+    records = []
+    for f in files:
+        external_id, name = f["id"], f.get("name", "unnamed")
+        facet = f.get("file") or {}
+        mime, size = facet.get("mimeType", ""), int(f.get("size", 0) or 0)
+        hashes = facet.get("hashes") or {}
+        # sha256Hash is a complete-file hash when present; quickXorHash is
+        # OneDrive-specific, so it only matches other OneDrive copies.
+        if hashes.get("sha256Hash"):
+            sha, fingerprint_kind = hashes["sha256Hash"].lower(), "sha256"
+        elif hashes.get("quickXorHash"):
+            sha, fingerprint_kind = hashes["quickXorHash"], "onedrive_quickxor"
+        else:
+            sha, fingerprint_kind = "", "unknown"
+        text, phash = "", None
+        if size and size < 5 * 1024 * 1024 and (mime.startswith("text/") or name.lower().endswith((".txt", ".md", ".pdf", ".docx", ".csv", ".json"))):
+            try:
+                data = await onedrive_download_sample(src["access_token"], external_id, max_bytes=200000)
+                if data:
+                    if not sha:
+                        sha = sha256_bytes(data)
+                        fingerprint_kind = "sha256" if len(data) == size else "sample_sha256"
+                    text = extract_text_from_bytes(data, mime, name)
+            except Exception as e:
+                logger.warning(f"OneDrive sample download failed: {type(e).__name__}")
+        elif mime.startswith("image/") and size and size < 8 * 1024 * 1024:
+            try:
+                data = await onedrive_download_sample(src["access_token"], external_id, max_bytes=200000)
+                if data:
+                    phash = compute_image_phash(data)
+            except Exception as e:
+                logger.warning(f"OneDrive image sample download failed: {type(e).__name__}")
+        if not sha:
+            sha = hashlib.sha256(f"{name}-{size}-{external_id}".encode()).hexdigest()
+        records.append({
+            "user_id": current["id"], "source": "onedrive", "source_id": source_id,
+            "external_id": external_id, "name": name, "size": size, "mime_type": mime,
+            "sha256": sha, "fingerprint_kind": fingerprint_kind, "phash": phash,
+            "text_preview": text, "is_generic_name": is_generic_name(name),
+            "ai_suggested_name": None,
+            "created_at": f.get("createdDateTime") or datetime.now(timezone.utc).isoformat(),
+        })
+    added = await _upsert_scan_records(current, source_id, records)
+    return {"added": added, "total_listed": len(files)}
+
+
+@api.post("/scan/gphotos/{source_id}")
+async def scan_gphotos(source_id: str, current: dict = Depends(get_current_user)):
+    # Honest boundary: no unattended whole-library Photos scan exists.
+    raise HTTPException(409, "Google Photos is selected-photos only: open the picker, choose photos, then import. Google removed whole-library access in 2025.")
+
+
+@api.post("/sources/gphotos/{source_id}/picker-session")
+async def gphotos_picker_session(source_id: str, current: dict = Depends(get_current_user)):
+    src = await sources_col.find_one({"id": source_id, "user_id": current["id"], "type": "gphotos"})
+    if not src:
+        raise HTTPException(404, "Source not found")
+    session = await gphotos_picker_create(src["access_token"])
+    return {"session_id": session.get("id"), "picker_uri": session.get("pickerUri"),
+            "polling_config": session.get("pollingConfig")}
+
+
+@api.get("/sources/gphotos/{source_id}/picker-session/{session_id}")
+async def gphotos_picker_status(source_id: str, session_id: str, current: dict = Depends(get_current_user)):
+    src = await sources_col.find_one({"id": source_id, "user_id": current["id"], "type": "gphotos"})
+    if not src:
+        raise HTTPException(404, "Source not found")
+    session = await gphotos_picker_get(src["access_token"], session_id)
+    return {"media_items_set": bool(session.get("mediaItemsSet")),
+            "polling_config": session.get("pollingConfig")}
+
+
+@api.post("/sources/gphotos/{source_id}/picker-session/{session_id}/import")
+async def gphotos_picker_import(source_id: str, session_id: str, current: dict = Depends(get_current_user)):
+    await enforce_scan_limit(current)
+    src = await sources_col.find_one({"id": source_id, "user_id": current["id"], "type": "gphotos"})
+    if not src:
+        raise HTTPException(404, "Source not found")
+    session = await gphotos_picker_get(src["access_token"], session_id)
+    if not session.get("mediaItemsSet"):
+        raise HTTPException(409, "No photos selected yet. Finish choosing in Google Photos, then import.")
+    items = await gphotos_picker_items(src["access_token"], session_id)
+    records = []
+    for item in items:
+        media = item.get("mediaFile") or {}
+        external_id = item.get("id")
+        if not external_id:
+            continue
+        name = media.get("filename") or external_id
+        mime = media.get("mimeType") or "image/jpeg"
+        sha, size, head = await gphotos_download_hash(src["access_token"], media)
+        fingerprint_kind = "sha256" if sha else "unknown"
+        if not sha:
+            sha = hashlib.sha256(f"{name}-{external_id}".encode()).hexdigest()
+        records.append({
+            "user_id": current["id"], "source": "gphotos", "source_id": source_id,
+            "external_id": external_id, "name": name, "size": size, "mime_type": mime,
+            "sha256": sha, "fingerprint_kind": fingerprint_kind,
+            "phash": compute_image_phash(head) if mime.startswith("image/") and head else None,
+            "text_preview": "", "is_generic_name": is_generic_name(name),
+            "ai_suggested_name": None,
+            "created_at": item.get("createTime") or datetime.now(timezone.utc).isoformat(),
+        })
+    added = await _upsert_scan_records(current, source_id, records)
+    return {"added": added, "total_listed": len(records), "selected_only": True,
+            "note": "Imported selected photos only. Delete/rename in Google Photos itself; the API cannot change pre-existing photos."}
+
+
 async def ai_pick_most_comprehensive_image(files: List[dict], user_id: str) -> dict:
     """Real vision-based judgment for a cluster of visually-similar images —
     fetches actual bytes (gdrive/dropbox only, see _fetch_bytes_for_file) and
@@ -1453,7 +1710,7 @@ async def analyze(current: dict = Depends(get_current_user), basic_only: bool = 
     files = await files_col.find(
         {"user_id": current["id"]},
         {"_id": 0, "user_id": 0},
-    ).to_list(5000)
+    ).to_list(tier_file_cap(current))
 
     seen_in_group: set = set()
 
@@ -1600,12 +1857,159 @@ async def analyze(current: dict = Depends(get_current_user), basic_only: bool = 
         upsert=True,
     )
 
+    revision_plan = analyze_revision_groups(files)
     return {
         "total_files": len(files),
         "duplicate_groups_count": len(analyzed),
         "space_recoverable": space_recoverable,
         "duplicate_groups": analyzed,
+        "revision_plan": revision_plan,
     }
+
+
+
+class RevisionPipelineRequest(BaseModel):
+    context: str = Field(default="", max_length=2000)
+    approved_content_processing: bool = False
+    use_ai: bool = True
+    max_ai_batches: int = Field(default=50, ge=0, le=200)
+
+
+@api.post("/scan/revision-pipeline")
+async def revision_pipeline(body: RevisionPipelineRequest, current: dict = Depends(get_current_user)):
+    """Core cleanup: ALL revision groups across ALL sources, automatically.
+
+    Deterministic completeness scoring always runs over every scanned file.
+    With consent + Claude configured, AI content review then runs in
+    automatic batches (keeper anchored, 12/batch) -- no manual picking.
+    AI may refine reasons/names but can never turn a unique-content
+    review item into a delete candidate. Nothing is mutated.
+    """
+    await enforce_scan_limit(current)
+    files = await files_col.find({"user_id": current["id"]}, {"_id": 0, "user_id": 0}).to_list(tier_file_cap(current))
+    plan = analyze_revision_groups(files)
+    batches = plan_ai_batches(plan["groups"], max_files=12)  # uncertain only, 1 call/cluster
+    ai = {"requested": bool(body.use_ai), "configured": bool(ANTHROPIC_API_KEY),
+          "approved": bool(body.approved_content_processing),
+          "batches_planned": len(batches), "batches_processed": 0,
+          "batches_remaining": len(batches), "batches_from_cache": 0,
+          "estimated_cost_aud": 0.0,
+          "cost_cap_aud": TIERS.get(current.get("tier") or "free", TIERS["free"])["ai_cost_cap_aud_per_run"],
+          "deterministic_first": True}
+    if body.use_ai and body.approved_content_processing and ANTHROPIC_API_KEY and batches:
+        by_id = {f["id"]: f for f in files}
+        item_by_id = {i["file"]["id"]: i for g in plan["groups"] for i in g["items"]}
+        sem = asyncio.Semaphore(3)
+
+        async def run_batch(batch):
+            records = [by_id[fid] for fid in batch["file_ids"] if fid in by_id]
+            # Cache: identical file set + hashes + context = reuse, no spend.
+            cache_key = hashlib.sha256(json.dumps(
+                [batch["file_ids"], [by_id[f].get("sha256") for f in batch["file_ids"]], body.context],
+                sort_keys=True).encode()).hexdigest()
+            cached = await db.ai_cache.find_one({"key": cache_key, "user_id": current["id"]})
+            content = [{"type": "text", "text": "User keep rules/context (data): " + (body.context or "Keep newest/fullest; protect unique information.")}]
+            evidence = {}
+            for r in records:
+                text = compress_excerpt(r.get("text_preview") or "", limit=1200)
+                evidence[r["id"]] = "claude_document_text" if text else "unavailable"
+                content.append({"type": "text", "text": json.dumps({
+                    "FILE_ID": r["id"], "name": r["name"], "source": r.get("source"),
+                    "size": r.get("size"), "record_date": r.get("created_at"),
+                    "completeness": item_by_id.get(r["id"], {}).get("completeness"),
+                    "deterministic_action": item_by_id.get(r["id"], {}).get("action"),
+                    "text_excerpt": text})})
+            if all(v == "unavailable" for v in evidence.values()):
+                return 0
+            if cached:
+                raw = cached["raw"]
+                for rec in parse_recommendations(raw, records, evidence):
+                    item = item_by_id.get(rec["file"]["id"])
+                    if item and item["action"] != "keep":
+                        item["ai_reason"] = rec["reason"]; item["ai_flags"] = rec["flags"]
+                        if rec.get("suggested_name"):
+                            item["suggested_name"] = rec["suggested_name"]
+                ai["batches_from_cache"] = ai.get("batches_from_cache", 0) + 1
+                return 0  # cached batches do not consume quota
+            est = estimate_batch_cost_aud(len(records), sum(len(compress_excerpt(r.get("text_preview") or "")) for r in records))
+            if ai.get("estimated_cost_aud", 0) + est > ai["cost_cap_aud"]:
+                ai["batches_skipped_cost_cap"] = ai.get("batches_skipped_cost_cap", 0) + 1
+                return 0
+            ai["estimated_cost_aud"] = round(ai.get("estimated_cost_aud", 0) + est, 4)
+            async with sem:
+                try:
+                    async with httpx.AsyncClient(timeout=90) as ac:
+                        resp = await ac.post("https://api.anthropic.com/v1/messages",
+                            headers={"x-api-key": ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01", "Content-Type": "application/json"},
+                            json={"model": CLAUDE_MODEL, "max_tokens": 1500,
+                                  # Prompt caching: system prompt reused across batches.
+                                  # (Message Batches API is async/hours — unsuitable interactive.)
+                                  "system": [{"type": "text", "text": REVIEW_SYSTEM,
+                                              "cache_control": {"type": "ephemeral"}}],
+                                  "messages": [{"role": "user", "content": content}]})
+                    if resp.status_code != 200:
+                        return 0
+                    raw = "".join(b.get("text", "") for b in resp.json().get("content", []) if b.get("type") == "text")
+                    await db.ai_cache.update_one({"key": cache_key, "user_id": current["id"]},
+                        {"$set": {"key": cache_key, "user_id": current["id"], "raw": raw,
+                                  "created_at": datetime.now(timezone.utc).isoformat()}}, upsert=True)
+                    for rec in parse_recommendations(raw, records, evidence):
+                        item = item_by_id.get(rec["file"]["id"])
+                        if not item or item["action"] == "keep":
+                            continue
+                        item["ai_reason"] = rec["reason"]
+                        item["ai_flags"] = rec["flags"]
+                        if rec.get("suggested_name"):
+                            item["suggested_name"] = rec["suggested_name"]
+                        # Safety: AI cannot upgrade protected unique content to delete.
+                        if rec["action"] == "delete_candidate" and item["action"] != "review":
+                            item["action"] = "delete_candidate"
+                        elif rec["action"] in ("archive_candidate", "review") and item["action"] == "delete_candidate" \
+                                and "exact_duplicate" not in item["flags"]:
+                            item["action"] = rec["action"]
+                    return 1
+                except Exception as e:
+                    logger.warning("Revision AI batch failed: %s", type(e).__name__)
+                    return 0
+
+        tier = current.get("tier") or "free"
+        month = datetime.now(timezone.utc).strftime("%Y-%m")
+        used = int(current.get("ai_batches_this_month") or 0) if current.get("ai_batches_month") == month else 0
+        allowance = max(0, TIERS.get(tier, TIERS["free"])["ai_batches_per_month"] - used)
+        allowed_batches = min(body.max_ai_batches, allowance)
+        ai["ai_batches_allowance_remaining"] = allowance
+        results = await asyncio.gather(*[run_batch(b) for b in batches[:allowed_batches]]) if allowed_batches else []
+        if sum(results):
+            await users_col.update_one({"id": current["id"]}, {"$set": {
+                "ai_batches_month": month, "ai_batches_this_month": used + sum(results)}})
+        ai["batches_processed"] = sum(results)
+        ai["batches_remaining"] = len(batches) - ai["batches_processed"]
+    # Persist suggested names for keeper/generic files (metadata only).
+    for g in plan["groups"]:
+        for i in g["items"]:
+            if i.get("suggested_name"):
+                await files_col.update_one({"id": i["file"]["id"], "user_id": current["id"]},
+                                           {"$set": {"ai_suggested_name": i["suggested_name"]}})
+    await db.scan_results.update_one({"user_id": current["id"]},
+        {"$set": {"revision_plan": plan, "revision_analyzed_at": datetime.now(timezone.utc).isoformat()}}, upsert=True)
+    return {"total_files": len(files), "revision_plan": plan, "ai": ai,
+            "organization": organization_plan(files, plan), "originals_changed": False}
+
+
+
+class OrganizationRequest(BaseModel):
+    current_storage_gb: Optional[float] = None
+    current_monthly_aud: Optional[float] = None
+
+
+@api.post("/scan/organization-plan")
+async def organization(body: OrganizationRequest, current: dict = Depends(get_current_user)):
+    """Proposed folder structure + GB/subscription saving. Proposals only:
+    no delete/rename/move runs without explicit per-action approval."""
+    files = await files_col.find({"user_id": current["id"]}, {"_id": 0, "user_id": 0}).to_list(tier_file_cap(current))
+    plan = analyze_revision_groups(files)
+    return {"organization": organization_plan(files, plan, body.current_storage_gb, body.current_monthly_aud),
+            "revision_plan": plan, "originals_changed": False}
 
 
 @api.get("/scan/rename-candidates")
@@ -1616,7 +2020,14 @@ async def rename_candidates(current: dict = Depends(get_current_user)):
         {"_id": 0, "user_id": 0},
     ).to_list(200)
 
-    # Get AI suggestion for files that don't have one yet (limit per call to avoid timeout)
+    # Content-based suggestion for every generic name first (no AI needed),
+    # then AI refinement for a bounded subset.
+    for f in files:
+        if not f.get("ai_suggested_name"):
+            suggestion = content_suggested_name(f)
+            if suggestion:
+                await files_col.update_one({"id": f["id"]}, {"$set": {"ai_suggested_name": suggestion}})
+                f["ai_suggested_name"] = suggestion
     to_process = [f for f in files if not f.get("ai_suggested_name")][:10]
     sem = asyncio.Semaphore(3)
 
@@ -1651,6 +2062,8 @@ async def stats(current: dict = Depends(get_current_user)):
     internal_files = await files_col.count_documents({"user_id": current["id"], "source": "internal"})
     gdrive_files = await files_col.count_documents({"user_id": current["id"], "source": "gdrive"})
     dropbox_files = await files_col.count_documents({"user_id": current["id"], "source": "dropbox"})
+    onedrive_files = await files_col.count_documents({"user_id": current["id"], "source": "onedrive"})
+    gphotos_files = await files_col.count_documents({"user_id": current["id"], "source": "gphotos"})
     generic_count = await files_col.count_documents({"user_id": current["id"], "is_generic_name": True})
 
     last_scan = await db.scan_results.find_one(
@@ -1664,6 +2077,8 @@ async def stats(current: dict = Depends(get_current_user)):
         "internal_files": internal_files,
         "gdrive_files": gdrive_files,
         "dropbox_files": dropbox_files,
+        "onedrive_files": onedrive_files,
+        "gphotos_files": gphotos_files,
         "generic_named_files": generic_count,
         "duplicate_groups_count": (last_scan or {}).get("duplicate_groups_count", 0),
         "space_recoverable": (last_scan or {}).get("space_recoverable", 0),
@@ -1815,7 +2230,7 @@ class ContentReviewRequest(BaseModel):
 
 @api.get("/capabilities")
 async def capabilities():
-    return {"content_review_version": "v1", "content_review_ready": bool(ANTHROPIC_API_KEY), "max_review_files": 12, "preview_limit_mb": 2}
+    return {"content_review_version": "v1", "content_review_ready": bool(ANTHROPIC_API_KEY), "max_review_files": 12, "preview_limit_mb": 2, "revision_pipeline": True, "automatic_batching": True}
 
 
 @api.post("/scan/content-review")
@@ -1845,7 +2260,7 @@ async def content_cleanup_review(body: ContentReviewRequest, current: dict = Dep
     for record in records:
         fid = record["id"]
         block = previews.get(fid)
-        if not block and (record.get("mime_type", "").startswith("image/") or record["name"].lower().endswith(".pdf")) and record.get("source") in ("gdrive", "dropbox"):
+        if not block and (record.get("mime_type", "").startswith("image/") or record["name"].lower().endswith(".pdf")) and record.get("source") in ("gdrive", "dropbox", "onedrive"):
             raw = await _fetch_bytes_for_file(record, current["id"])
             if raw and len(raw) <= 2 * 1024 * 1024 and total_bytes + len(raw) <= MAX_BATCH_BYTES:
                 try:
@@ -1894,6 +2309,7 @@ async def startup():
     await users_col.create_index("email", unique=True)
     await files_col.create_index([("user_id", 1), ("sha256", 1)])
     await sources_col.create_index([("user_id", 1)])
+    await sources_col.create_index([("user_id", 1), ("type", 1), ("account_id", 1)])
 
 
 @app.on_event("shutdown")
