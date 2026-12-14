@@ -81,7 +81,14 @@ if not ANTHROPIC_API_KEY:
 CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5")
 
 OWNER_EMAIL = os.environ.get("OWNER_EMAIL", "ascensiondigitalagency@outlook.com")
-FRONTEND_URL = os.environ.get("FRONTEND_URL", "http://localhost:3000")
+FRONTEND_URL = os.environ.get("FRONTEND_URL", "https://cleaner.raven-sharp.com").rstrip("/")
+STRIPE_PRICE_ID_PRO = os.environ.get("STRIPE_PRICE_ID_PRO", "")
+GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "")
+SMTP_HOST = os.environ.get("SMTP_HOST", "")
+SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
+SMTP_USER = os.environ.get("SMTP_USER", "")
+SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "")
+SMTP_FROM = os.environ.get("SMTP_FROM", SMTP_USER or "no-reply@raven-sharp.com")
 STRIPE_KEY = os.environ.get("STRIPE_API_KEY", "")
 STRIPE_WEBHOOK_SECRET = os.environ.get("STRIPE_WEBHOOK_SECRET", "")
 if STRIPE_KEY and not STRIPE_WEBHOOK_SECRET:
@@ -136,6 +143,23 @@ class UserOut(BaseModel):
     id: str
     email: str
     full_name: Optional[str] = None
+    tier: str = "free"
+    scans_this_month: int = 0
+    scans_limit: int = 20
+    max_sources: int = 1
+
+
+class GoogleAuthIn(BaseModel):
+    credential: str
+
+
+class ForgotIn(BaseModel):
+    email: EmailStr
+
+
+class ResetIn(BaseModel):
+    token: str
+    password: str = Field(..., min_length=6, max_length=128)
 
 
 class ConnectDrive(BaseModel):
@@ -193,6 +217,36 @@ def verify_pw(p: str, h: str) -> bool:
 def create_token(uid: str) -> str:
     expire = datetime.now(timezone.utc) + timedelta(minutes=TOKEN_EXPIRE_MIN)
     return jwt.encode({"sub": uid, "exp": expire}, JWT_SECRET, algorithm=JWT_ALG)
+
+
+def user_public(user: dict) -> dict:
+    tier = user.get("tier") or "free"
+    limits = TIERS.get(tier, TIERS["free"])
+    return {"id": user["id"], "email": user["email"], "full_name": user.get("full_name"),
+            "tier": tier, "scans_this_month": int(user.get("scans_this_month") or 0),
+            "scans_limit": limits["scans_per_month"], "max_sources": limits["max_sources"]}
+
+
+async def enforce_scan_limit(user: dict):
+    tier = user.get("tier") or "free"
+    if tier in ("pro", "owner"):
+        return
+    month = datetime.now(timezone.utc).strftime("%Y-%m")
+    if user.get("scans_month") != month:
+        await users_col.update_one({"id": user["id"]}, {"$set": {"scans_month": month, "scans_this_month": 0}})
+        user["scans_month"] = month; user["scans_this_month"] = 0
+    if int(user.get("scans_this_month") or 0) >= TIERS["free"]["scans_per_month"]:
+        raise HTTPException(402, "Free plan scan limit reached (20/month). Upgrade to Pro for unlimited scans.")
+    await users_col.update_one({"id": user["id"]}, {"$inc": {"scans_this_month": 1}})
+
+
+async def enforce_source_limit(user: dict):
+    tier = user.get("tier") or "free"
+    if tier in ("pro", "owner"):
+        return
+    count = await sources_col.count_documents({"user_id": user["id"]})
+    if count >= TIERS["free"]["max_sources"]:
+        raise HTTPException(402, "Free plan includes 1 connected source. Upgrade to Pro for more.")
 
 
 async def get_current_user(token: Annotated[str, Depends(oauth2)]) -> dict:
@@ -830,24 +884,96 @@ async def signup(payload: UserSignup):
     await users_col.insert_one(user_doc)
     return Token(
         access_token=create_token(uid),
-        user={"id": uid, "email": user_doc["email"], "full_name": user_doc.get("full_name")},
+        user=user_public(user_doc),
     )
 
 
 @api.post("/auth/login", response_model=Token)
 async def login(payload: UserLogin):
     user = await users_col.find_one({"email": payload.email.lower()})
-    if not user or not verify_pw(payload.password, user["password_hash"]):
+    if not user or not user.get("password_hash") or not verify_pw(payload.password, user["password_hash"]):
         raise HTTPException(401, "Invalid email or password")
     return Token(
         access_token=create_token(user["id"]),
-        user={"id": user["id"], "email": user["email"], "full_name": user.get("full_name")},
+        user=user_public(user),
     )
 
 
 @api.get("/auth/me", response_model=UserOut)
 async def me(current: dict = Depends(get_current_user)):
-    return UserOut(id=current["id"], email=current["email"], full_name=current.get("full_name"))
+    return UserOut(**user_public(current))
+
+
+@api.get("/auth/config")
+async def auth_config():
+    return {"google_client_id": GOOGLE_CLIENT_ID or None, "google_signin": bool(GOOGLE_CLIENT_ID)}
+
+
+@api.post("/auth/google", response_model=Token)
+async def google_auth(payload: GoogleAuthIn):
+    if not GOOGLE_CLIENT_ID:
+        raise HTTPException(503, "Google sign-in is not configured yet.")
+    async with httpx.AsyncClient(timeout=20) as c:
+        r = await c.get("https://oauth2.googleapis.com/tokeninfo", params={"id_token": payload.credential})
+    if r.status_code != 200:
+        raise HTTPException(401, "Invalid Google credential")
+    info = r.json()
+    if info.get("aud") != GOOGLE_CLIENT_ID or info.get("email_verified") not in ("true", True):
+        raise HTTPException(401, "Invalid Google credential")
+    email = (info.get("email") or "").lower()
+    if not email:
+        raise HTTPException(401, "Google account has no email")
+    user = await users_col.find_one({"email": email})
+    if not user:
+        uid = str(uuid.uuid4())
+        user = {"id": uid, "email": email, "full_name": info.get("name"),
+                "password_hash": None, "google_sub": info.get("sub"),
+                "tier": "owner" if email == OWNER_EMAIL.lower() else "free",
+                "scans_this_month": 0, "subscription_id": None,
+                "created_at": datetime.now(timezone.utc).isoformat()}
+        await users_col.insert_one(user)
+    elif not user.get("google_sub"):
+        await users_col.update_one({"id": user["id"]}, {"$set": {"google_sub": info.get("sub")}})
+    return Token(access_token=create_token(user["id"]), user=user_public(user))
+
+
+@api.post("/auth/forgot")
+async def forgot_password(payload: ForgotIn):
+    # Always same response (no account enumeration). Reset link emailed if SMTP set.
+    user = await users_col.find_one({"email": payload.email.lower()})
+    if user:
+        import secrets as _s
+        raw = _s.token_urlsafe(32)
+        await users_col.update_one({"id": user["id"]}, {"$set": {
+            "reset_token_hash": hashlib.sha256(raw.encode()).hexdigest(),
+            "reset_expires": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()}})
+        link = f"{FRONTEND_URL}/app.html?reset={raw}"
+        if SMTP_HOST and SMTP_USER:
+            try:
+                import smtplib
+                from email.message import EmailMessage
+                msg = EmailMessage()
+                msg["Subject"] = "Reset your Smart AI Cleaner password"
+                msg["From"] = SMTP_FROM; msg["To"] = user["email"]
+                msg.set_content(f"Reset your password within 1 hour:\n{link}\n\nIf you did not ask, ignore this email.")
+                with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=20) as smtp:
+                    smtp.starttls(); smtp.login(SMTP_USER, SMTP_PASSWORD); smtp.send_message(msg)
+            except Exception as e:
+                logger.warning("Password reset email failed: %s", type(e).__name__)
+        else:
+            logger.warning("Password reset requested but SMTP not configured; link not sent")
+    return {"ok": True, "message": "If that email has an account, a reset link has been sent."}
+
+
+@api.post("/auth/reset")
+async def reset_password(payload: ResetIn):
+    th = hashlib.sha256(payload.token.encode()).hexdigest()
+    user = await users_col.find_one({"reset_token_hash": th})
+    if not user or (user.get("reset_expires") or "") < datetime.now(timezone.utc).isoformat():
+        raise HTTPException(400, "Reset link is invalid or expired")
+    await users_col.update_one({"id": user["id"]}, {"$set": {"password_hash": hash_pw(payload.password)},
+                                                     "$unset": {"reset_token_hash": "", "reset_expires": ""}})
+    return {"ok": True}
 
 
 # ----- Sources -----
@@ -862,6 +988,7 @@ async def list_sources(current: dict = Depends(get_current_user)):
 
 @api.post("/sources/gdrive")
 async def connect_gdrive(body: ConnectDrive, current: dict = Depends(get_current_user)):
+    await enforce_source_limit(current)
     # validate token by calling drive
     try:
         await drive_list_files(body.access_token, page_size=1)
@@ -882,6 +1009,7 @@ async def connect_gdrive(body: ConnectDrive, current: dict = Depends(get_current
 
 @api.post("/sources/dropbox")
 async def connect_dropbox(body: ConnectDropbox, current: dict = Depends(get_current_user)):
+    await enforce_source_limit(current)
     try:
         await dropbox_list_files(body.access_token)
     except HTTPException as e:
@@ -901,6 +1029,7 @@ async def connect_dropbox(body: ConnectDropbox, current: dict = Depends(get_curr
 
 @api.post("/sources/onedrive")
 async def connect_onedrive(body: ConnectOneDrive, current: dict = Depends(get_current_user)):
+    await enforce_source_limit(current)
     try:
         await onedrive_list_files(body.access_token, page_size=1)
     except HTTPException as e:
@@ -920,6 +1049,7 @@ async def connect_onedrive(body: ConnectOneDrive, current: dict = Depends(get_cu
 
 @api.post("/sources/gphotos")
 async def connect_gphotos(body: ConnectGPhotos, current: dict = Depends(get_current_user)):
+    await enforce_source_limit(current)
     try:
         await gphotos_list_files(body.access_token, page_size=1)
     except HTTPException as e:
@@ -1103,6 +1233,7 @@ async def rename_file(file_id: str, body: RenameApprove, current: dict = Depends
 # ----- Scanning -----
 @api.post("/scan/gdrive/{source_id}")
 async def scan_gdrive(source_id: str, current: dict = Depends(get_current_user)):
+    await enforce_scan_limit(current)
     src = await sources_col.find_one({"id": source_id, "user_id": current["id"], "type": "gdrive"})
     if not src:
         raise HTTPException(404, "Source not found")
@@ -1177,6 +1308,7 @@ async def scan_gdrive(source_id: str, current: dict = Depends(get_current_user))
 
 @api.post("/scan/dropbox/{source_id}")
 async def scan_dropbox(source_id: str, current: dict = Depends(get_current_user)):
+    await enforce_scan_limit(current)
     src = await sources_col.find_one({"id": source_id, "user_id": current["id"], "type": "dropbox"})
     if not src:
         raise HTTPException(404, "Source not found")
@@ -1308,6 +1440,7 @@ async def ai_pick_most_comprehensive_image(files: List[dict], user_id: str) -> d
 # ----- Dedup + rename suggestions -----
 @api.post("/scan/analyze")
 async def analyze(current: dict = Depends(get_current_user), basic_only: bool = False):
+    await enforce_scan_limit(current)
     """Four-phase dedup:
     1. Exact fingerprint matches → deterministic recommendation, no AI.
     2. Near-duplicates / drafts: cluster by filename root + same extension.
@@ -1549,23 +1682,43 @@ async def create_checkout(payload: CheckoutIn, current: dict = Depends(get_curre
     if payload.tier != "pro":
         raise HTTPException(400, "Invalid tier")
     async with httpx.AsyncClient(timeout=30) as c:
-        res = await c.post("https://api.stripe.com/v1/checkout/sessions",
-            headers={"Authorization": f"Bearer {STRIPE_KEY}"},
-            data={"mode": "subscription",
-                  "line_items[0][price_data][currency]": "aud",
-                  "line_items[0][price_data][product_data][name]": "Raven Sharp Smart Cleaner — Pro",
-                  "line_items[0][price_data][unit_amount]": str(TIERS["pro"]["price"] * 100),
-                  "line_items[0][price_data][recurring][interval]": "month",
+        data = {"mode": "subscription",
                   "line_items[0][quantity]": "1",
-                  "success_url": f"{FRONTEND_URL}/account?session_id={{CHECKOUT_SESSION_ID}}",
-                  "cancel_url": f"{FRONTEND_URL}/pricing",
+                  "success_url": f"{FRONTEND_URL}/app.html?upgraded=1&session_id={{CHECKOUT_SESSION_ID}}",
+                  "cancel_url": f"{FRONTEND_URL}/index.html#pricing",
                   "customer_email": current["email"],
                   "metadata[user_id]": current["id"],
-                  "metadata[tier]": payload.tier})
+                  "metadata[tier]": payload.tier}
+        if STRIPE_PRICE_ID_PRO:
+            data["line_items[0][price]"] = STRIPE_PRICE_ID_PRO
+        else:
+            data.update({
+                  "line_items[0][price_data][currency]": "aud",
+                  "line_items[0][price_data][product_data][name]": "Raven Sharp Smart AI Cleaner — Pro",
+                  "line_items[0][price_data][unit_amount]": str(TIERS["pro"]["price"] * 100),
+                  "line_items[0][price_data][recurring][interval]": "month"})
+        res = await c.post("https://api.stripe.com/v1/checkout/sessions",
+            headers={"Authorization": f"Bearer {STRIPE_KEY}"}, data=data)
         if res.status_code != 200:
             logger.error(f"Stripe checkout error: {res.text[:500]}")
             raise HTTPException(500, "Unable to create checkout session.")
         return {"checkout_url": res.json()["url"]}
+
+
+@api.post("/billing/cancel")
+async def cancel_subscription(current: dict = Depends(get_current_user)):
+    sub = current.get("subscription_id")
+    if not sub:
+        raise HTTPException(400, "No active subscription on this account")
+    if not STRIPE_KEY:
+        raise HTTPException(503, "Stripe is not configured.")
+    async with httpx.AsyncClient(timeout=30) as c:
+        res = await c.delete(f"https://api.stripe.com/v1/subscriptions/{sub}",
+                             headers={"Authorization": f"Bearer {STRIPE_KEY}"})
+    if res.status_code != 200:
+        raise HTTPException(500, "Unable to cancel subscription.")
+    await users_col.update_one({"id": current["id"]}, {"$set": {"tier": "free", "subscription_id": None}})
+    return {"ok": True, "tier": "free"}
 
 
 def verify_stripe_signature(payload: bytes, sig_header: str, secret: str, tolerance_sec: int = 300) -> bool:
